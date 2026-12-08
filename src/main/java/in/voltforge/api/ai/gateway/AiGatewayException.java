@@ -16,11 +16,17 @@ public class AiGatewayException extends RuntimeException {
     private final HttpStatus status;
     private final String errorCode;
     private final boolean retryable;
+    private final Integer retryAfterSeconds;
 
     public AiGatewayException(HttpStatus status, String errorCode, String message, boolean retryable) {
+        this(status, errorCode, message, retryable, null);
+    }
+
+    public AiGatewayException(HttpStatus status, String errorCode, String message, boolean retryable, Integer retryAfterSeconds) {
         super(message);
         this.status = status;
         this.errorCode = errorCode;
         this.retryable = retryable;
+        this.retryAfterSeconds = retryAfterSeconds;
     }
 }

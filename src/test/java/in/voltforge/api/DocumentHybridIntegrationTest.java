@@ -97,4 +97,32 @@ class DocumentHybridIntegrationTest {
             assertThat(DocumentHybridSearch.fuse(rows,vectors,v,terms)).as(query.get("text").asText()).isEmpty();
         }
     }
+
+    @Test void hybridCacheLookupScopesStrictlyToAuthorizedOwnedChunks() {
+        model("c".repeat(64));
+        var ownerDoc = upload("ZX555 regulator output 3.3V.");
+        var otherDoc = documents.save(other, null, null, "Other ref",
+                extractor.extract("ZX555 regulator secret 9.9V.".getBytes(StandardCharsets.UTF_8), "other.txt"));
+
+        var ownerSource = documents.retrieve(owner, null, List.of(ownerDoc.id()), "regulator output").getFirst();
+        var otherSource = documents.retrieve(other, null, List.of(otherDoc.id()), "regulator secret").getFirst();
+        String ownerChunk = (String) ownerSource.get("sourceId");
+        String otherChunk = (String) otherSource.get("sourceId");
+
+        assertThat(embeddings.findByChunkIdInAndModelId(List.of(ownerChunk), "c".repeat(64))).hasSize(1);
+        assertThat(embeddings.findByChunkIdInAndModelId(List.of(otherChunk), "c".repeat(64))).hasSize(1);
+
+        // Other owner cannot retrieve ownerDoc (nor touch ownerChunk cache); owner retrieval never sees otherChunk.
+        assertThatThrownBy(() -> documents.retrieve(other, null, List.of(ownerDoc.id()), "regulator output"))
+                .isInstanceOf(ResourceNotFoundException.class);
+        var ownerResults = documents.retrieve(owner, null, List.of(ownerDoc.id()), "regulator output");
+        assertThat(ownerResults).extracting(r -> (String) r.get("sourceId")).containsExactly(ownerChunk);
+        assertThat(ownerResults).noneMatch(r -> otherChunk.equals(r.get("sourceId")));
+
+        // Cross-user hybrid query with matching term still cannot read another user's cached chunk embedding.
+        assertThatThrownBy(() -> documents.retrieve(other, null, List.of(ownerDoc.id()), "regulator output"))
+                .isInstanceOf(ResourceNotFoundException.class);
+        var otherResults = documents.retrieve(other, null, List.of(otherDoc.id()), "regulator secret");
+        assertThat(otherResults).extracting(r -> (String) r.get("sourceId")).containsExactly(otherChunk);
+    }
 }

@@ -12,7 +12,6 @@ public final class ConversationRequests {
     public static class Send extends AiChatRequest {
         @NotBlank @Pattern(regexp = "[a-fA-F0-9-]{36}") private String clientRequestId;
         private boolean retry;
-        private boolean includeProjectContext;
         @Override public String toString() { return "ConversationSend[private content omitted]"; }
     }
 }

@@ -25,6 +25,8 @@ class ConversationPreflightErrorTest {
                 case "FORBIDDEN" -> new in.voltforge.api.common.exception.ForbiddenException("Project sharing required");
                 case "BAD_REQUEST" -> new in.voltforge.api.common.exception.BadRequestException("Invalid context");
                 case "CHAT_REQUEST_REUSED" -> new in.voltforge.api.common.exception.ConflictException(kind,"Request already used");
+                case "AI_BUSY_DEFAULT" -> new AiGatewayException(HttpStatus.TOO_MANY_REQUESTS, "AI_GLOBAL_STREAM_LIMIT", "Busy", true);
+                case "AI_BUSY_EXPLICIT" -> new AiGatewayException(HttpStatus.TOO_MANY_REQUESTS, "AI_BUSY", "Busy", true, 9);
                 default -> new in.voltforge.api.common.exception.ResourceNotFoundException("Conversation","id","synthetic");
             };
         }
@@ -42,5 +44,20 @@ class ConversationPreflightErrorTest {
             .perform(post("/stream").accept(MediaType.TEXT_EVENT_STREAM))
             .andExpect(status().isServiceUnavailable()).andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
             .andExpect(jsonPath("$.errorCode").value("AI_EMBEDDING_UNAVAILABLE"));
+    }
+    @Test void emitsRetryAfterHeaderOnTooManyRequestsAiGatewayExceptions() throws Exception {
+        var mvc = MockMvcBuilders.standaloneSetup(new FailingPreflight()).setControllerAdvice(new GlobalExceptionHandler()).build();
+        mvc.perform(post("/stream/AI_BUSY_DEFAULT").accept(MediaType.TEXT_EVENT_STREAM))
+            .andExpect(status().isTooManyRequests())
+            .andExpect(header().string("Retry-After", "5"))
+            .andExpect(jsonPath("$.errorCode").value("AI_GLOBAL_STREAM_LIMIT"))
+            .andExpect(jsonPath("$.data.retryable").value(true))
+            .andExpect(jsonPath("$.data.retryAfterSeconds").value(5));
+        mvc.perform(post("/stream/AI_BUSY_EXPLICIT").accept(MediaType.TEXT_EVENT_STREAM))
+            .andExpect(status().isTooManyRequests())
+            .andExpect(header().string("Retry-After", "9"))
+            .andExpect(jsonPath("$.errorCode").value("AI_BUSY"))
+            .andExpect(jsonPath("$.data.retryable").value(true))
+            .andExpect(jsonPath("$.data.retryAfterSeconds").value(9));
     }
 }

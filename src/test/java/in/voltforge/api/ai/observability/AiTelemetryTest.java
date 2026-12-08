@@ -198,4 +198,57 @@ class AiTelemetryTest {
         assertThat(snapshot.get("rawProjectContentStored")).isEqualTo(false);
         assertThat(snapshot.get("rawModelOutputStored")).isEqualTo(false);
     }
+
+    @Test
+    void globalLimitAndUpstreamBusyTriggerAdmissionSaturationWithoutUnboundedLabels() {
+        var clock = new java.util.concurrent.atomic.AtomicLong(0);
+        var telemetry = new AiTelemetry(clock::get);
+
+        telemetry.recordAdmissionRejected("AI_GLOBAL_STREAM_LIMIT");
+        assertThat(capacityAlert(telemetry)).isTrue();
+        clock.set(300_000_000_000L);
+        assertThat(capacityAlert(telemetry)).isFalse();
+
+        telemetry.recordAdmissionRejected("AI_BUSY");
+        assertThat(capacityAlert(telemetry)).isTrue();
+        telemetry.recordFaultCode("AI_GENERATION_TIMEOUT");
+        telemetry.recordFaultCode("PRIVATE_TIMEOUT_SECRET_USER_99");
+
+        var snapshot = telemetry.snapshot();
+        assertThat(snapshot.toString()).doesNotContain("PRIVATE_TIMEOUT_SECRET");
+        assertThat(((Map<?, ?>) ((Map<?, ?>) snapshot.get("alerts")).get("state")).size()).isEqualTo(6);
+        var rejections = (Map<?, ?>) ((Map<?, ?>) snapshot.get("capacity")).get("admissionRejections");
+        assertThat(rejections.get("AI_GLOBAL_STREAM_LIMIT")).isEqualTo(1L);
+        assertThat(rejections.get("AI_BUSY")).isEqualTo(1L);
+        var faultCodes = (Map<?, ?>) snapshot.get("faultCodes");
+        assertThat(faultCodes.get("AI_GENERATION_TIMEOUT")).isEqualTo(1L);
+        assertThat(faultCodes.get("other")).isEqualTo(1L);
+    }
+
+    @Test
+    void usageLifecycleCountersUseFixedCardinalityLabelsAndNeverStorePrivateContent() {
+        AiTelemetry telemetry = new AiTelemetry();
+        telemetry.recordUsageLifecycle("reserved", null);
+        telemetry.recordUsageLifecycle("finalized", "measured");
+        telemetry.recordUsageLifecycle("released", "partial");
+        telemetry.recordUsageLifecycle("PRIVATE_STATE_SECRET", "PRIVATE_STATUS_SECRET");
+
+        Map<String, Object> snapshot = telemetry.snapshot();
+        assertThat(snapshot.toString()).doesNotContain("PRIVATE_STATE_SECRET", "PRIVATE_STATUS_SECRET");
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> usage = (Map<String, Object>) snapshot.get("usage");
+        @SuppressWarnings("unchecked")
+        Map<String, Long> states = (Map<String, Long>) usage.get("states");
+        @SuppressWarnings("unchecked")
+        Map<String, Long> statuses = (Map<String, Long>) usage.get("measurementStatus");
+
+        assertThat(states).containsEntry("reserved", 1L)
+                .containsEntry("finalized", 1L)
+                .containsEntry("released", 1L)
+                .containsEntry("other", 1L);
+        assertThat(statuses).containsEntry("measured", 1L)
+                .containsEntry("partial", 1L)
+                .containsEntry("other", 1L);
+    }
 }

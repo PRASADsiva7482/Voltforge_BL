@@ -47,12 +47,25 @@ public class AiTelemetry implements HealthIndicator {
             "start", "status", "keepalive", "sources", "tool", "citation", "uncertainty",
             "token", "delta", "proposal", "complete", "done", "error");
     private static final Set<String> ADMISSION_CODES = Set.of(
-            "AI_AUTHENTICATION_REQUIRED", "AI_USER_STREAM_LIMIT", "AI_PROJECT_STREAM_LIMIT");
+            "AI_AUTHENTICATION_REQUIRED", "AI_USER_STREAM_LIMIT", "AI_PROJECT_STREAM_LIMIT",
+            "AI_GLOBAL_STREAM_LIMIT", "AI_BUSY");
+    private static final Set<String> FAULT_CODES = Set.of(
+            "AI_MODEL_UNAVAILABLE", "AI_SERVICE_UNAVAILABLE",
+            "AI_WEB_UNAVAILABLE", "WEB_DISABLED", "SEARCH_PROVIDER_UNAVAILABLE",
+            "PERSISTENCE_FAILED", "AI_GENERATION_TIMEOUT", "AI_BUSY",
+            "AI_USER_STREAM_LIMIT", "AI_PROJECT_STREAM_LIMIT", "AI_GLOBAL_STREAM_LIMIT",
+            "AI_GATEWAY_STREAM_FAILED", "AI_RESPONSE_LIMIT", "AI_CONTEXT_LIMIT",
+            "AI_SERVICE_AUTH_FAILED", "AI_EMPTY_RESPONSE");
+    private static final Set<String> USAGE_STATES = Set.of("reserved", "finalized", "released");
+    private static final Set<String> MEASUREMENT_STATUSES = Set.of("measured", "partial", "unavailable");
 
     private final ConcurrentMap<String, LongAdder> startedByOperation = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LongAdder> completedByOutcome = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LongAdder> admissionRejections = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, LongAdder> faultCodes = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LongAdder> streamEvents = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, LongAdder> usageStates = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, LongAdder> usageMeasurementStatuses = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LatencyWindow> latencyByOperation = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LatencyWindow> stageLatency = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, LongAdder> stageOutcomes = new ConcurrentHashMap<>();
@@ -88,6 +101,10 @@ public class AiTelemetry implements HealthIndicator {
     }
 
     public void recordFaultCode(String code) {
+        if (code != null && !code.isBlank()) {
+            String safeFault = FAULT_CODES.contains(code) ? code : "other";
+            faultCodes.computeIfAbsent(safeFault, ignored -> new LongAdder()).increment();
+        }
         String signal = switch (code == null ? "" : code) {
             case "AI_MODEL_UNAVAILABLE", "AI_SERVICE_UNAVAILABLE" -> "modelUnavailable";
             case "AI_WEB_UNAVAILABLE", "WEB_DISABLED", "SEARCH_PROVIDER_UNAVAILABLE" -> "searchUnavailable";
@@ -150,8 +167,25 @@ public class AiTelemetry implements HealthIndicator {
 
     public void recordAdmissionRejected(String code) {
         admissionRejections.computeIfAbsent(safeCode(code), ignored -> new LongAdder()).increment();
-        if ("AI_USER_STREAM_LIMIT".equals(code) || "AI_PROJECT_STREAM_LIMIT".equals(code)) {
+        if ("AI_USER_STREAM_LIMIT".equals(code)
+                || "AI_PROJECT_STREAM_LIMIT".equals(code)
+                || "AI_GLOBAL_STREAM_LIMIT".equals(code)
+                || "AI_BUSY".equals(code)) {
             lastCapacityRejection.accumulateAndGet(clock.getAsLong(), Math::max);
+        }
+    }
+
+    /** Records bounded fixed-cardinality usage lifecycle state and measurement status counters. */
+    public void recordUsageLifecycle(String state, String measurementStatus) {
+        if (state != null) {
+            String normalizedState = state.trim().toLowerCase(java.util.Locale.ROOT);
+            String safeState = USAGE_STATES.contains(normalizedState) ? normalizedState : "other";
+            usageStates.computeIfAbsent(safeState, ignored -> new LongAdder()).increment();
+        }
+        if (measurementStatus != null) {
+            String normalizedStatus = measurementStatus.trim().toLowerCase(java.util.Locale.ROOT);
+            String safeStatus = MEASUREMENT_STATUSES.contains(normalizedStatus) ? normalizedStatus : "other";
+            usageMeasurementStatuses.computeIfAbsent(safeStatus, ignored -> new LongAdder()).increment();
         }
     }
 
@@ -174,8 +208,12 @@ public class AiTelemetry implements HealthIndicator {
                 "admissionRejections", sortedCounts(admissionRejections),
                 "activeRequests", activeRequests.get(),
                 "activeStreams", activeStreams.get()));
+        result.put("faultCodes", sortedCounts(faultCodes));
         result.put("stages", Map.of("latencyMs", sortedLatency(stageLatency),
                 "outcomes", sortedCounts(stageOutcomes)));
+        result.put("usage", Map.of(
+                "states", sortedCounts(usageStates),
+                "measurementStatus", sortedCounts(usageMeasurementStatuses)));
         long lastRejection = lastCapacityRejection.get();
         long age = clock.getAsLong() - lastRejection;
         boolean admissionSaturation = lastRejection != Long.MIN_VALUE && age >= 0 && age < ALERT_WINDOW_NANOS;

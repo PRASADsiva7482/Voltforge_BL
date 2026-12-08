@@ -67,10 +67,35 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(AiGatewayException.class)
-    public ResponseEntity<ApiResponse<Void>> handleAiGateway(AiGatewayException ex) {
+    public ResponseEntity<ApiResponse<Map<String, Object>>> handleAiGateway(AiGatewayException ex) {
         log.warn("AI gateway request rejected: {} ({})", ex.getMessage(), ex.getErrorCode());
-        return ResponseEntity.status(ex.getStatus())
-                .contentType(MediaType.APPLICATION_JSON).body(ApiResponse.error(ex.getMessage(), ex.getErrorCode()));
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(ex.getStatus())
+                .contentType(MediaType.APPLICATION_JSON);
+        Integer retryAfter = ex.getRetryAfterSeconds();
+        Integer effectiveRetryAfter = null;
+        if (ex.getStatus() == HttpStatus.TOO_MANY_REQUESTS) {
+            effectiveRetryAfter = retryAfter != null && retryAfter > 0 ? retryAfter : 5;
+            response.header("Retry-After", Integer.toString(effectiveRetryAfter));
+        } else if (retryAfter != null && retryAfter > 0) {
+            effectiveRetryAfter = retryAfter;
+            response.header("Retry-After", Integer.toString(effectiveRetryAfter));
+        }
+        ApiResponse<Map<String, Object>> body;
+        if (effectiveRetryAfter != null) {
+            body = ApiResponse.<Map<String, Object>>builder()
+                    .success(false)
+                    .message(ex.getMessage())
+                    .errorCode(ex.getErrorCode())
+                    .data(Map.of(
+                            "retryable", ex.isRetryable(),
+                            "retryAfterSeconds", effectiveRetryAfter
+                    ))
+                    .timestamp(java.time.LocalDateTime.now())
+                    .build();
+        } else {
+            body = ApiResponse.error(ex.getMessage(), ex.getErrorCode());
+        }
+        return response.body(body);
     }
 
     @ExceptionHandler(ResourceNotFoundException.class)

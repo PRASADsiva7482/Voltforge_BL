@@ -130,4 +130,66 @@ public class DocumentService {
             return source;
         }).toList();
     }
+
+    /**
+     * Revalidates document ownership, project-sharing boundary, and current version/chunk
+     * currency inside the reserving write transaction after out-of-lock retrieval.
+     */
+    @Transactional(readOnly = true)
+    public void revalidateEvidenceAccess(String subject, String projectId,
+                                         List<String> selected, List<Map<String, Object>> evidence) {
+        boolean hasSelected = selected != null && !selected.isEmpty();
+        boolean hasEvidence = evidence != null && !evidence.isEmpty();
+        if (!hasSelected && !hasEvidence) {
+            return;
+        }
+        if (!hasSelected) {
+            throw new ForbiddenException("Document evidence is not authorized without document selection");
+        }
+        if (selected.size() > 10 || new HashSet<>(selected).size() != selected.size()) {
+            throw new BadRequestException("Choose up to 10 distinct documents");
+        }
+
+        Map<String, DocumentVersion> currentVersions = new LinkedHashMap<>();
+        for (String id : selected) {
+            var doc = owned(subject, id);
+            if (doc.getProjectId() != null && !Objects.equals(projectId, doc.getProjectId())) {
+                throw new ForbiddenException("Enable context sharing in the document's project conversation before using it");
+            }
+            var version = versions.findByDocumentIdAndVersionNumber(id, doc.getCurrentVersion())
+                    .orElseThrow(() -> new ResourceNotFoundException("Document version", "documentId", id));
+            currentVersions.put(id, version);
+        }
+
+        if (evidence == null) {
+            return;
+        }
+        for (Map<String, Object> item : evidence) {
+            if (item == null) {
+                throw new ForbiddenException("Retrieved document evidence is invalid");
+            }
+            String docId = item.get("documentId") instanceof String s ? s : null;
+            String versionId = item.get("versionId") instanceof String s ? s : null;
+            String sourceId = item.get("sourceId") instanceof String s ? s : null;
+            if (docId == null || !currentVersions.containsKey(docId)) {
+                throw new ForbiddenException("Retrieved document evidence does not match the selected documents");
+            }
+            DocumentVersion currentVersion = currentVersions.get(docId);
+            if (versionId == null || !Objects.equals(versionId, currentVersion.getId())) {
+                throw new ConflictException("DOCUMENT_VERSION_CHANGED",
+                        "A selected document was updated while preparing this response. Retry to retrieve the latest version.");
+            }
+            String contentHash = item.get("contentHash") instanceof String s ? s : null;
+            if (contentHash != null && !Objects.equals(contentHash, currentVersion.getContentHash())) {
+                throw new ConflictException("DOCUMENT_VERSION_CHANGED",
+                        "A selected document was updated while preparing this response. Retry to retrieve the latest version.");
+            }
+            if (sourceId != null && chunks.findById(sourceId)
+                    .filter(c -> Objects.equals(c.getVersionId(), currentVersion.getId()))
+                    .isEmpty()) {
+                throw new ConflictException("DOCUMENT_VERSION_CHANGED",
+                        "A selected document chunk is no longer current. Retry to retrieve the latest version.");
+            }
+        }
+    }
 }

@@ -8,6 +8,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Small process-local admission controller for long-lived AI streams.
@@ -17,10 +18,13 @@ import java.util.Map;
 @Component
 public class AiRequestAdmission {
 
+    private static final int DEFAULT_RETRY_AFTER_SECONDS = 5;
+
     private final VoltforgeAiConfig config;
     private final AiTelemetry telemetry;
     private final Map<String, Integer> activeByUser = new HashMap<>();
     private final Map<String, Integer> activeByProject = new HashMap<>();
+    private int activeTotal;
 
     public AiRequestAdmission(VoltforgeAiConfig config) {
         this(config, new AiTelemetry());
@@ -40,32 +44,49 @@ public class AiRequestAdmission {
         }
         String projectKey = projectId == null || projectId.isBlank() ? null : projectId;
         int userActive = activeByUser.getOrDefault(userId, 0);
-        if (userActive >= config.getMaxConcurrentStreamsPerUser()) {
+        if (userActive >= Math.max(1, config.getMaxConcurrentStreamsPerUser())) {
             telemetry.recordAdmissionRejected("AI_USER_STREAM_LIMIT");
             throw new AiGatewayException(HttpStatus.TOO_MANY_REQUESTS,
-                    "AI_USER_STREAM_LIMIT", "Too many AI responses are already active for this user", true);
+                    "AI_USER_STREAM_LIMIT", "Too many AI responses are already active for this user",
+                    true, DEFAULT_RETRY_AFTER_SECONDS);
         }
         if (projectKey != null && activeByProject.getOrDefault(projectKey, 0)
-                >= config.getMaxConcurrentStreamsPerProject()) {
+                >= Math.max(1, config.getMaxConcurrentStreamsPerProject())) {
             telemetry.recordAdmissionRejected("AI_PROJECT_STREAM_LIMIT");
             throw new AiGatewayException(HttpStatus.TOO_MANY_REQUESTS,
-                    "AI_PROJECT_STREAM_LIMIT", "Too many AI responses are already active for this project", true);
+                    "AI_PROJECT_STREAM_LIMIT", "Too many AI responses are already active for this project",
+                    true, DEFAULT_RETRY_AFTER_SECONDS);
+        }
+        if (activeTotal >= Math.max(1, config.getMaxConcurrentStreams())) {
+            telemetry.recordAdmissionRejected("AI_GLOBAL_STREAM_LIMIT");
+            throw new AiGatewayException(HttpStatus.TOO_MANY_REQUESTS,
+                    "AI_GLOBAL_STREAM_LIMIT", "VoltForge AI capacity is currently busy. Retry shortly.",
+                    true, DEFAULT_RETRY_AFTER_SECONDS);
         }
         activeByUser.merge(userId, 1, Integer::sum);
         if (projectKey != null) {
             activeByProject.merge(projectKey, 1, Integer::sum);
         }
+        activeTotal += 1;
         return new Lease(userId, projectKey);
+    }
+
+    public synchronized int activeStreamsTotal() {
+        return activeTotal;
     }
 
     public synchronized int activeStreamsForUser(String userId) {
         return activeByUser.getOrDefault(userId, 0);
     }
 
+    public synchronized int activeStreamsForProject(String projectId) {
+        return projectId == null ? 0 : activeByProject.getOrDefault(projectId, 0);
+    }
+
     public final class Lease implements AutoCloseable {
         private final String userId;
         private final String projectId;
-        private boolean closed;
+        private final AtomicBoolean closed = new AtomicBoolean();
 
         private Lease(String userId, String projectId) {
             this.userId = userId;
@@ -73,12 +94,10 @@ public class AiRequestAdmission {
         }
 
         @Override
-        public synchronized void close() {
-            if (closed) {
-                return;
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                release(userId, projectId);
             }
-            closed = true;
-            release(userId, projectId);
         }
     }
 
@@ -87,6 +106,7 @@ public class AiRequestAdmission {
         if (projectId != null) {
             decrement(activeByProject, projectId);
         }
+        activeTotal = Math.max(0, activeTotal - 1);
     }
 
     private void decrement(Map<String, Integer> counts, String key) {

@@ -26,6 +26,32 @@ public class AiChatRequest {
     @JsonIgnore
     private String attemptId;
 
+    /** Server-internal operation identifier; cannot be forged through JSON. */
+    @JsonIgnore
+    private String operationId;
+
+    /** Client-estimated usage/token/entitlement claims are never accepted as authority. */
+    @JsonIgnore
+    private Map<String, Object> usage;
+
+    @JsonIgnore
+    private Integer tokenCount;
+
+    @JsonIgnore
+    private Integer promptTokens;
+
+    @JsonIgnore
+    private Integer completionTokens;
+
+    @JsonIgnore
+    private Integer totalTokens;
+
+    @JsonIgnore
+    private Map<String, Object> entitlement;
+
+    @JsonIgnore
+    private String entitlementToken;
+
     /** Set only by the authenticated controller; never accepted from JSON. */
     @JsonIgnore
     private String authenticatedUserId;
@@ -33,6 +59,12 @@ public class AiChatRequest {
     /** Server-loaded preferences; cannot be supplied by the browser. */
     @JsonIgnore
     private Map<String,String> approvedUserPreferences;
+
+    /** Server-assembled provenance; never accepted from browser JSON. */
+    @JsonIgnore
+    private Map<String, Object> contextProvenance;
+
+    private Boolean includeProjectContext;
 
     @NotBlank(message = "Message is required")
     @Size(max = 6000, message = "Message must not exceed 6000 characters")
@@ -51,10 +83,13 @@ public class AiChatRequest {
 
     private String canvasContext;
 
+    @Size(max = 80)
     private String boardType;
 
+    @Size(max = 200)
     private List<Map<String, Object>> components;
 
+    @Size(max = 400)
     private List<Map<String, Object>> wires;
 
     private Map<String, Object> netlist;

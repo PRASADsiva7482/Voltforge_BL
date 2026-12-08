@@ -42,4 +42,5 @@ public class AiChatResponse {
     private Map<String, Object> internetRetrieval;
     private Map<String, Object> grounding;
     private Map<String, Object> memory;
+    private Map<String, Object> usage;
 }

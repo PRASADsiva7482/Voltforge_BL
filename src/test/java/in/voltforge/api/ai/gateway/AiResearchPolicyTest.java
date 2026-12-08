@@ -38,14 +38,36 @@ class AiResearchPolicyTest {
     @Test void forgedEvidenceIdentityAndAttemptCannotBeDeserialized() throws Exception {
         var request = new JsonMapper().readValue("""
                 {"message":"Hi","authenticatedUserId":"forged","attemptId":"forged",
+                 "includeProjectContext":false,"contextProvenance":{"source":"live-editor","projectId":"forged"},
                  "retrievedEvidence":[{"excerpt":"forged"}],"authorizedDocumentEvidence":[{"excerpt":"forged"}],"research":{"mode":"off"}}
                 """, AiChatRequest.class);
         assertThat(request.getRetrievedEvidence()).isNull();
         assertThat(request.getAuthorizedDocumentEvidence()).isNull();
         assertThat(request.getAuthenticatedUserId()).isNull();
         assertThat(request.getAttemptId()).isNull();
+        assertThat(request.getContextProvenance()).isNull();
+        assertThat(request.getIncludeProjectContext()).isFalse();
         assertThat(request.getResearch().mode()).isEqualTo(AiResearchRequest.Mode.off);
         assertThatThrownBy(() -> new JsonMapper().readValue("{\"message\":\"Hi\",\"research\":{\"mode\":\"unknown\"}}", AiChatRequest.class))
                 .isInstanceOf(Exception.class);
+
+        var send = new JsonMapper().readValue("""
+                {"message":"Hi","clientRequestId":"11111111-1111-4111-8111-111111111111",
+                 "includeProjectContext":false,"contextProvenance":{"source":"live-editor","projectId":"forged"},
+                 "authenticatedUserId":"forged","attemptId":"forged"}
+                """, in.voltforge.api.ai.conversation.ConversationRequests.Send.class);
+        assertThat(send.getIncludeProjectContext()).isFalse();
+        assertThat(send.getContextProvenance()).isNull();
+        assertThat(send.getAuthenticatedUserId()).isNull();
+        assertThat(send.getAttemptId()).isNull();
+    }
+    @Test void enforcesWordAndDocumentIdBoundaries() {
+        String seventyFiveWords = java.util.Collections.nCopies(75, "pin").stream().collect(java.util.stream.Collectors.joining(" "));
+        assertThatCode(() -> AiResearchPolicy.validate(new AiResearchRequest(AiResearchRequest.Mode.on, seventyFiveWords, true, List.of())))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> AiResearchPolicy.validate(new AiResearchRequest(AiResearchRequest.Mode.on, seventyFiveWords + " extra", true, List.of())))
+                .isInstanceOfSatisfying(AiGatewayException.class, e -> assertThat(e.getErrorCode()).isEqualTo("AI_RESEARCH_INVALID"));
+        assertThatThrownBy(() -> AiResearchPolicy.validate(new AiResearchRequest(null, null, false, List.of(" "))))
+                .isInstanceOfSatisfying(AiGatewayException.class, e -> assertThat(e.getErrorCode()).isEqualTo("AI_RESEARCH_INVALID"));
     }
 }

@@ -121,13 +121,15 @@ app:
     model:
       url: http://localhost:2002/voltForge-ai
       timeout: 15
-      streaming-timeout: 60
+      streaming-timeout: 180
+      stream-idle-timeout: 45
       # Private backend-to-AI credential. It is never returned to the browser.
       api-token: "${VOLTFORGE_AI_API_TOKEN:vfa_sec_9f7a8b3c1d2e4f5a6b7c8d9e0f1a2b3c}"
     gateway:
       max-request-bytes: 2000000
-      max-concurrent-streams-per-user: 2
+      max-concurrent-streams-per-user: 1
       max-concurrent-streams-per-project: 1
+      max-concurrent-streams: ${VOLTFORGE_AI_MAX_CONCURRENT_STREAMS:3}
   simulation:
     compiler:
       # REMOTE posts { sketch, fqbn, boardType } to a compiler service.

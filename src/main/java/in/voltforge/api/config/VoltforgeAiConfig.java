@@ -22,7 +22,10 @@ public class VoltforgeAiConfig {
     private int timeoutSeconds = 15;
 
     @Value("${app.ai.model.streaming-timeout}")
-    private int streamingTimeoutSeconds = 60;
+    private int streamingTimeoutSeconds = 180;
+
+    @Value("${app.ai.model.stream-idle-timeout:45}")
+    private int streamIdleTimeoutSeconds = 45;
 
     @Value("${app.ai.model.api-token}")
     private String apiToken;
@@ -34,10 +37,13 @@ public class VoltforgeAiConfig {
     private int maxRequestBytes = 2_000_000;
 
     @Value("${app.ai.gateway.max-concurrent-streams-per-user}")
-    private int maxConcurrentStreamsPerUser = 2;
+    private int maxConcurrentStreamsPerUser = 1;
 
     @Value("${app.ai.gateway.max-concurrent-streams-per-project}")
     private int maxConcurrentStreamsPerProject = 1;
+
+    @Value("${app.ai.gateway.max-concurrent-streams:3}")
+    private int maxConcurrentStreams = 3;
 
     @PostConstruct
     void validateProductionSecurityConfiguration() {
@@ -81,7 +87,15 @@ public class VoltforgeAiConfig {
         }
     }
 
-    private int effectiveStreamingTimeoutSeconds() {
-        return Math.max(1, Math.min(streamingTimeoutSeconds, 120));
+    public int getStreamIdleTimeoutSeconds() {
+        return effectiveStreamIdleTimeoutSeconds();
+    }
+
+    public int effectiveStreamIdleTimeoutSeconds() {
+        return Math.max(1, Math.min(streamIdleTimeoutSeconds, 300));
+    }
+
+    public int effectiveStreamingTimeoutSeconds() {
+        return Math.max(1, Math.min(streamingTimeoutSeconds, 300));
     }
 }

@@ -1,14 +1,17 @@
 package in.voltforge.api.ai.controller;
 
 import in.voltforge.api.ai.dto.*;
+import in.voltforge.api.ai.gateway.AiEntitlementPolicy;
 import in.voltforge.api.ai.gateway.AiGatewayException;
 import in.voltforge.api.ai.gateway.AiGatewayPolicy;
+import in.voltforge.api.ai.gateway.AiUsageLedger;
+import in.voltforge.api.ai.gateway.PermissiveAiEntitlementPolicy;
 import in.voltforge.api.ai.service.AiService;
 import in.voltforge.api.common.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -20,17 +23,47 @@ import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
 import java.util.Map;
+import java.util.UUID;
 import in.voltforge.api.project.service.ProjectService;
 
 @RestController
 @RequestMapping("/api/v1/ai")
-@RequiredArgsConstructor
 @Tag(name = "AI", description = "AI-assisted circuit and code generation APIs (powered by VoltForge AI)")
 public class AiController {
 
     private final AiService aiService;
     private final ProjectService projectService;
     private final AiGatewayPolicy gatewayPolicy;
+    private final AiEntitlementPolicy entitlementPolicy;
+    private final AiUsageLedger usageLedger;
+
+    @Autowired
+    public AiController(AiService aiService,
+                        ProjectService projectService,
+                        AiGatewayPolicy gatewayPolicy,
+                        AiEntitlementPolicy entitlementPolicy,
+                        AiUsageLedger usageLedger) {
+        this.aiService = aiService;
+        this.projectService = projectService;
+        this.gatewayPolicy = gatewayPolicy;
+        this.entitlementPolicy = entitlementPolicy != null ? entitlementPolicy : new PermissiveAiEntitlementPolicy();
+        this.usageLedger = usageLedger;
+    }
+
+    /** Compatibility constructor for focused controller unit tests with custom entitlement policy. */
+    public AiController(AiService aiService,
+                        ProjectService projectService,
+                        AiGatewayPolicy gatewayPolicy,
+                        AiEntitlementPolicy entitlementPolicy) {
+        this(aiService, projectService, gatewayPolicy, entitlementPolicy, null);
+    }
+
+    /** Compatibility constructor for focused controller unit tests. */
+    public AiController(AiService aiService,
+                        ProjectService projectService,
+                        AiGatewayPolicy gatewayPolicy) {
+        this(aiService, projectService, gatewayPolicy, new PermissiveAiEntitlementPolicy(), null);
+    }
 
     @PostMapping("/generate-circuit")
     @Operation(summary = "Generate circuit using AI")
@@ -63,6 +96,7 @@ public class AiController {
             @AuthenticationPrincipal Jwt jwt) {
         bindAuthenticatedScope(request, jwt);
         if(request.getResearch()!=null&&!request.getResearch().documentIds().isEmpty()) throw new AiGatewayException(HttpStatus.BAD_REQUEST,"DOCUMENT_STREAM_REQUIRED","Use a saved conversation to retrieve selected documents",false);
+        authorizeOperationEntitlement(request, jwt, AiEntitlementPolicy.OperationType.CHAT_SYNC);
         AiChatResponse response = aiService.chat(request);
         return ResponseEntity.ok(ApiResponse.success("AI response generated", response));
     }
@@ -74,6 +108,7 @@ public class AiController {
             @AuthenticationPrincipal Jwt jwt) {
         bindAuthenticatedScope(request, jwt);
         if(request.getResearch()!=null&&!request.getResearch().documentIds().isEmpty()) throw new AiGatewayException(HttpStatus.BAD_REQUEST,"DOCUMENT_STREAM_REQUIRED","Use a saved conversation to retrieve selected documents",false);
+        authorizeOperationEntitlement(request, jwt, AiEntitlementPolicy.OperationType.CHAT_STREAM);
         return ResponseEntity.ok()
                 .header("Cache-Control", "no-store, no-transform")
                 .header("X-Accel-Buffering", "no")
@@ -182,11 +217,69 @@ public class AiController {
                     "AI_AUTHENTICATION_REQUIRED", "Authenticated AI identity required", false);
         }
         request.setAuthenticatedUserId(jwt.getSubject());
-        if (request.getProjectId() != null) {
+        if (Boolean.FALSE.equals(request.getIncludeProjectContext())) {
+            gatewayPolicy.clearUnconsentedProjectContext(request);
+        } else if (request.getProjectId() != null && !request.getProjectId().isBlank()) {
             requireProjectAccess(request.getProjectId(), jwt);
-            validateCurrentRevision(request, jwt);
+            String currentRevision = validateCurrentRevision(request, jwt);
+            if ((request.getProjectRevision() == null || request.getProjectRevision().isBlank())
+                    && currentRevision != null && !currentRevision.isBlank()) {
+                request.setProjectRevision(currentRevision);
+            }
+        } else if (request.getIncludeProjectContext() == null
+                && request.getProjectId() == null
+                && (request.getProjectRevision() == null || request.getProjectRevision().isBlank())) {
+            gatewayPolicy.clearUnconsentedProjectContext(request);
         }
+        request.setMemory(null);
+        request.setRetrievedEvidence(null);
+        request.setAuthorizedDocumentEvidence(null);
+        request.setApprovedUserPreferences(null);
+        request.setAttemptId(null);
+        request.setOperationId(null);
+        request.setUsage(null);
+        request.setTokenCount(null);
+        request.setPromptTokens(null);
+        request.setCompletionTokens(null);
+        request.setTotalTokens(null);
+        request.setEntitlement(null);
+        request.setEntitlementToken(null);
         gatewayPolicy.validateChatRequest(request);
+        request.setContextProvenance(gatewayPolicy.buildContextProvenance(request));
+    }
+
+    private void authorizeOperationEntitlement(
+            AiChatRequest request,
+            Jwt jwt,
+            AiEntitlementPolicy.OperationType operationType) {
+        String operationId = "direct:" + UUID.randomUUID();
+        String attemptId = UUID.randomUUID().toString();
+        if (usageLedger != null && usageLedger.isFinalizedCompleted(operationId)) {
+            throw new AiGatewayException(HttpStatus.CONFLICT, "CHAT_REQUEST_REUSED",
+                    "This AI operation has already completed.", false);
+        }
+        request.setOperationId(operationId);
+        request.setAttemptId(attemptId);
+        boolean webRequested = request.getResearch() != null
+                && request.getResearch().mode() != AiResearchRequest.Mode.off;
+        int requestedDocCount = request.getResearch() != null
+                ? request.getResearch().documentIds().size() : 0;
+        AiEntitlementPolicy.EntitlementReservation reservation = entitlementPolicy.authorizeAndReserve(
+                new AiEntitlementPolicy.EntitlementCheckRequest(
+                        jwt.getSubject(),
+                        request.getProjectId(),
+                        operationType,
+                        operationId,
+                        attemptId,
+                        requestedDocCount,
+                        webRequested));
+        if (reservation == null || !reservation.allowed()) {
+            String reasonCode = reservation != null && reservation.reasonCode() != null && !reservation.reasonCode().isBlank()
+                    ? reservation.reasonCode() : "AI_ENTITLEMENT_DENIED";
+            String message = reservation != null && reservation.message() != null && !reservation.message().isBlank()
+                    ? reservation.message() : "This AI operation is not permitted under your current entitlement.";
+            throw new AiGatewayException(HttpStatus.FORBIDDEN, reasonCode, message, false);
+        }
     }
 
     private void requireProjectAccess(String projectId, Jwt jwt) {
@@ -197,18 +290,17 @@ public class AiController {
         }
     }
 
-    private void validateCurrentRevision(AiChatRequest request, Jwt jwt) {
-        if (request.getProjectRevision() == null || request.getProjectRevision().isBlank()) {
-            return;
-        }
+    private String validateCurrentRevision(AiChatRequest request, Jwt jwt) {
         String currentRevision = projectService.getProjectRevision(
                 request.getProjectId(), jwt.getSubject());
-        if (currentRevision != null && !currentRevision.equals(request.getProjectRevision())) {
+        if (request.getProjectRevision() != null && !request.getProjectRevision().isBlank()
+                && currentRevision != null && !currentRevision.equals(request.getProjectRevision())) {
             throw new AiGatewayException(HttpStatus.CONFLICT,
                     "AI_PROJECT_REVISION_STALE",
                     "The project changed while this AI request was being prepared; regenerate from the current project",
                     false);
         }
+        return currentRevision;
     }
 
     @PostMapping("/review-code")

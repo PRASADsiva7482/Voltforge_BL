@@ -11,7 +11,7 @@ public final class AiResearchPolicy {
         boolean hasQuery = request.publicQuery() != null && !request.publicQuery().isBlank();
         if (request.publicQuery() != null && request.publicQuery().length() > 500
                 || request.documentIds().size() > 10
-                || request.documentIds().stream().anyMatch(id -> id.isBlank() || id.length() > 80)) {
+                || request.documentIds().stream().anyMatch(id -> id == null || id.isBlank() || id.length() > 80)) {
             throw invalid("Research input exceeds the permitted limits");
         }
         if (request.mode() == AiResearchRequest.Mode.off) {

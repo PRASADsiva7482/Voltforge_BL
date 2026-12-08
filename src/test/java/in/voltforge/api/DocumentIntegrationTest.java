@@ -125,4 +125,42 @@ class DocumentIntegrationTest {
             assertThat(response.statusCode()).isEqualTo(201); assertThat(response.body()).contains("HTTP reference");
         }
     }
+
+    @Test void revalidateEvidenceAccessDetectsVersionDriftUnsharedProjectAndDeletion() {
+        var owner = users.findByKeycloakId(alice).orElseThrow();
+        var p = new Project();
+        p.setOwner(owner);
+        p.setName("Doc revalidation scope");
+        p.setBoardType(in.voltforge.api.common.enums.BoardType.ARDUINO_UNO);
+        projects.saveAndFlush(p);
+
+        var doc = documents.save(alice, p.getId(), null, "Versioned reference", text("ZX123 voltage 3.3 V"));
+        var retrieved = documents.retrieve(alice, p.getId(), List.of(doc.id()), "ZX123 voltage");
+
+        // Matching owner, project, and version passes.
+        assertThatCode(() -> documents.revalidateEvidenceAccess(alice, p.getId(), List.of(doc.id()), retrieved))
+                .doesNotThrowAnyException();
+
+        // Removing project sharing fails closed.
+        assertThatThrownBy(() -> documents.revalidateEvidenceAccess(alice, null, List.of(doc.id()), retrieved))
+                .isInstanceOf(ForbiddenException.class);
+
+        // Another user fails closed.
+        assertThatThrownBy(() -> documents.revalidateEvidenceAccess(bob, p.getId(), List.of(doc.id()), retrieved))
+                .isInstanceOf(ResourceNotFoundException.class);
+
+        // Saving a newer version invalidates previously retrieved version evidence (version drift).
+        documents.save(alice, p.getId(), doc.id(), "Versioned reference", text("ZX123 voltage 5.0 V"));
+        assertThatThrownBy(() -> documents.revalidateEvidenceAccess(alice, p.getId(), List.of(doc.id()), retrieved))
+                .isInstanceOfSatisfying(ConflictException.class, ex -> assertThat(ex.getErrorCode()).isEqualTo("DOCUMENT_VERSION_CHANGED"));
+
+        // Deletion invalidates access.
+        documents.delete(alice, doc.id());
+        assertThatThrownBy(() -> documents.revalidateEvidenceAccess(alice, p.getId(), List.of(doc.id()), retrieved))
+                .isInstanceOf(ResourceNotFoundException.class);
+
+        // Missing selection when evidence is supplied fails closed.
+        assertThatThrownBy(() -> documents.revalidateEvidenceAccess(alice, p.getId(), List.of(), retrieved))
+                .isInstanceOf(ForbiddenException.class);
+    }
 }

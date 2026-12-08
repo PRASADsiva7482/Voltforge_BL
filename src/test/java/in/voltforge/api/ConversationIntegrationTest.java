@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT,properties={
-    "spring.profiles.active=test","spring.datasource.url=jdbc:h2:mem:chat;MODE=MySQL;DB_CLOSE_DELAY=-1",
+    "spring.profiles.active=test","app.ai.documents.hybrid-enabled=false","spring.datasource.url=jdbc:h2:mem:chat;MODE=MySQL;DB_CLOSE_DELAY=-1",
     "spring.datasource.username=sa","spring.datasource.password=","spring.datasource.driver-class-name=org.h2.Driver",
     "spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.H2Dialect","spring.jpa.hibernate.ddl-auto=create-drop",
     "spring.flyway.enabled=false","server.address=127.0.0.1","logging.level.root=WARN","logging.level.in.voltforge.api=WARN","logging.level.org.springframework=WARN"
@@ -39,8 +39,14 @@ class ConversationIntegrationTest {
     @Autowired ProjectRepository projects;
     @Autowired in.voltforge.api.ai.memory.UserMemoryService memory;
     @Autowired in.voltforge.api.ai.observability.AiTelemetry telemetry;
+    @Autowired in.voltforge.api.ai.gateway.AiUsageLedger usageLedger;
+    @Autowired in.voltforge.api.ai.gateway.AiGatewayPolicy gatewayPolicy;
+    @Autowired in.voltforge.api.project.service.ProjectService projectService;
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
     @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
     in.voltforge.api.ai.memory.UserMemoryRepository memoryRows;
+    @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+    in.voltforge.api.ai.document.DocumentService documents;
     @MockitoBean AiService ai;
     @MockitoBean JwtDecoder jwtDecoder;
     @MockitoBean IdentityAvailabilityService identityAvailability;
@@ -492,5 +498,627 @@ class ConversationIntegrationTest {
             var deleted=client.send(HttpRequest.newBuilder(URI.create(base+"/units")).header("Authorization","Bearer memory-alice").DELETE().build(),HttpResponse.BodyHandlers.ofString());
             assertThat(deleted.statusCode()).isEqualTo(200); assertThat(memory.list(alice)).isEmpty();
         }
+    }
+
+    @Test void concurrentDuplicateSendsReserveOnceAndLostAckReplayDoesNotReinvokeModel() throws Exception {
+        var c = store.create(alice, null);
+        String clientRequestId = UUID.randomUUID().toString();
+        var barrier = new java.util.concurrent.CyclicBarrier(2);
+        doAnswer(inv -> {
+            barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return List.of();
+        }).when(documents).retrieve(eq(alice), isNull(), anyList(), eq("Concurrent idempotency probe"));
+
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            java.util.concurrent.Callable<Object> sendAttempt = () -> {
+                var req = new ConversationRequests.Send();
+                req.setMessage("Concurrent idempotency probe");
+                req.setClientRequestId(clientRequestId);
+                try {
+                    return store.begin(alice, c.id(), req);
+                } catch (ConflictException ex) {
+                    return ex;
+                }
+            };
+            var f1 = pool.submit(sendAttempt);
+            var f2 = pool.submit(sendAttempt);
+            var r1 = f1.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            var r2 = f2.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            var results = List.of(r1, r2);
+            var winner = results.stream().filter(ConversationStore.Turn.class::isInstance)
+                .map(ConversationStore.Turn.class::cast).findFirst().orElseThrow();
+            var loser = results.stream().filter(ConflictException.class::isInstance)
+                .map(ConflictException.class::cast).findFirst().orElseThrow();
+            assertThat(loser.getErrorCode()).isEqualTo("CHAT_GENERATING");
+            assertThat(store.history(alice, c.id(), 0, 50).getTotalElements()).isEqualTo(2);
+
+            providerSuccess();
+            stream.stream(winner).collectList().block(Duration.ofSeconds(10));
+
+            var replayNoRetry = new ConversationRequests.Send();
+            replayNoRetry.setMessage("Concurrent idempotency probe");
+            replayNoRetry.setClientRequestId(clientRequestId);
+            replayNoRetry.setRetry(false);
+            var replay1 = store.begin(alice, c.id(), replayNoRetry);
+            assertThat(replay1.replay()).isTrue();
+            assertThat(replay1.user().id()).isEqualTo(winner.user().id());
+            assertThat(replay1.assistant().id()).isEqualTo(winner.assistant().id());
+            assertThat(replay1.assistant().content()).isEqualTo("Hello world");
+
+            replayNoRetry.setRetry(true);
+            var replay2 = store.begin(alice, c.id(), replayNoRetry);
+            assertThat(replay2.replay()).isTrue();
+            assertThat(replay2.assistant().id()).isEqualTo(winner.assistant().id());
+
+            verify(ai, times(1)).chatStream(any());
+            assertThat(store.history(alice, c.id(), 0, 50).getTotalElements()).isEqualTo(2);
+        } finally {
+            reset(documents);
+        }
+
+        // Defensive guard: orphaned user row without assistant must throw structured 409 ConflictException.
+        var orphan = new ConversationMessage();
+        String orphanRequestId = UUID.randomUUID().toString();
+        orphan.setConversationId(c.id());
+        orphan.setClientRequestId(orphanRequestId);
+        orphan.setSequenceNumber(99);
+        orphan.setRole("user");
+        orphan.setStatus("completed");
+        orphan.setContent("Orphan turn");
+        messages.saveAndFlush(orphan);
+        var orphanReq = new ConversationRequests.Send();
+        orphanReq.setMessage("Orphan turn");
+        orphanReq.setClientRequestId(orphanRequestId);
+        assertThatThrownBy(() -> store.begin(alice, c.id(), orphanReq))
+            .isInstanceOfSatisfying(ConflictException.class, ex -> assertThat(ex.getErrorCode()).isEqualTo("CHAT_TURN_INCOMPLETE"));
+    }
+
+    @Test void beginDoesNotHoldConversationLockDuringSlowRetrievalAndDetectsConcurrentRevisionEdit() throws Exception {
+        var project = new Project();
+        project.setName("Concurrent revision edit");
+        project.setOwner(users.findByKeycloakId(alice).orElseThrow());
+        project = projects.saveAndFlush(project);
+        var c = store.create(alice, project.getId());
+
+        var retrievalStarted = new java.util.concurrent.CountDownLatch(1);
+        var allowRetrievalFinish = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(inv -> {
+            retrievalStarted.countDown();
+            assertThat(allowRetrievalFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return List.of();
+        }).when(documents).retrieve(eq(alice), eq(project.getId()), anyList(), eq("Slow retrieval probe"));
+
+        var req = input("Slow retrieval probe");
+        req.setIncludeProjectContext(true);
+        req.setProjectId(project.getId());
+        req.setProjectRevision(Long.toString(project.getDocumentRevision()));
+
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var beginFuture = pool.submit(() -> store.begin(alice, c.id(), req));
+            assertThat(retrievalStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            // While documents.retrieve is blocked, concurrent row-locking operations on the conversation do not block.
+            assertThat(store.get(alice, c.id()).id()).isEqualTo(c.id());
+            store.stop(alice, c.id());
+
+            // Advance the project revision while retrieval is still running.
+            project.setDescription("Edited mid-retrieval");
+            projects.saveAndFlush(project);
+
+            allowRetrievalFinish.countDown();
+            assertThatThrownBy(() -> {
+                try {
+                    beginFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    throw ex.getCause();
+                }
+            }).isInstanceOfSatisfying(ConflictException.class,
+                ex -> assertThat(ex.getErrorCode()).isEqualTo("AI_PROJECT_REVISION_STALE"));
+            assertThat(store.history(alice, c.id(), 0, 50)).isEmpty();
+        } finally {
+            allowRetrievalFinish.countDown();
+            reset(documents);
+        }
+    }
+
+    @Test void stalePendingRecoveryPreservesPartialContentAndCitationsAndSupportsRetry() {
+        var c = store.create(alice, null);
+        var req1 = input("Crash recovery turn 1");
+        req1.setResearch(new in.voltforge.api.ai.dto.AiResearchRequest(
+            in.voltforge.api.ai.dto.AiResearchRequest.Mode.on, "ATmega328P datasheet", true, List.of()));
+        var turn1 = store.begin(alice, c.id(), req1);
+        store.checkpoint(turn1, "Partial answer [S1]", "pending",
+            Map.of("citations", List.of(Map.of("citationId", "S1", "title", "ATmega328P"))));
+
+        var staleTime = java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(10));
+        jdbc.update("UPDATE ai_messages SET updated_at = ? WHERE id = ?", staleTime, turn1.assistant().id());
+        jdbc.update("UPDATE ai_conversations SET updated_at = ? WHERE id = ?", staleTime, c.id());
+        var beforeRecover = conversations.findById(c.id()).orElseThrow().getUpdatedAt();
+
+        var recoveredHistory = store.history(alice, c.id(), 0, 50).getContent();
+        assertThat(recoveredHistory.getFirst().status()).isEqualTo("interrupted");
+        assertThat(recoveredHistory.getFirst().content()).isEqualTo("Partial answer [S1]");
+        assertThat(recoveredHistory.getFirst().metadata()).containsKey("citations");
+        assertThat(recoveredHistory.getFirst().metadata()).containsEntry("errorCode", "AI_STREAM_INTERRUPTED");
+        assertThat(store.get(alice, c.id()).updatedAt()).isAfter(beforeRecover);
+
+        // Also verify begin(..., retry=true) recovers a stale pending turn directly without a prior history() call.
+        var req2 = input("Crash recovery turn 2");
+        var turn2 = store.begin(alice, c.id(), req2);
+        store.checkpoint(turn2, "Second partial", "pending", Map.of());
+        jdbc.update("UPDATE ai_messages SET updated_at = ? WHERE id = ?", staleTime, turn2.assistant().id());
+        req2.setRetry(true);
+        providerSuccess();
+        var retried = store.begin(alice, c.id(), req2);
+        assertThat(retried.replay()).isFalse();
+        assertThat(retried.user().id()).isEqualTo(turn2.user().id());
+        assertThat(retried.assistant().id()).isEqualTo(turn2.assistant().id());
+        assertThat(retried.attemptId()).isNotEqualTo(turn2.attemptId());
+        stream.stream(retried).collectList().block(Duration.ofSeconds(10));
+        var messagesAfter = store.history(alice, c.id(), 0, 50);
+        assertThat(messagesAfter.getTotalElements()).isEqualTo(4);
+        assertThat(messagesAfter.getContent().getFirst().status()).isEqualTo("completed");
+        assertThat(messagesAfter.getContent().getFirst().content()).isEqualTo("Hello world");
+    }
+
+    @Test void stopSetsInterruptedErrorCodePreservesCitationsBumpsActivityAndBlocksLateComplete() {
+        var c = store.create(alice, null);
+        var req = input("Stop metadata probe");
+        var turn = store.begin(alice, c.id(), req);
+        store.checkpoint(turn, "Partial stop output", "pending",
+            Map.of("citations", List.of(Map.of("citationId", "S1", "title", "Uno")), "mode", "neural"));
+        var olderTime = java.sql.Timestamp.valueOf(LocalDateTime.now().minusMinutes(2));
+        jdbc.update("UPDATE ai_conversations SET updated_at = ? WHERE id = ?", olderTime, c.id());
+        var beforeStop = conversations.findById(c.id()).orElseThrow().getUpdatedAt();
+
+        store.stop(alice, c.id());
+
+        var afterStopSummary = store.get(alice, c.id());
+        assertThat(afterStopSummary.updatedAt()).isAfter(beforeStop);
+        var stopped = store.history(alice, c.id(), 0, 50).getContent().getFirst();
+        assertThat(stopped.status()).isEqualTo("interrupted");
+        assertThat(stopped.content()).isEqualTo("Partial stop output");
+        assertThat(stopped.metadata()).containsEntry("errorCode", "AI_STREAM_INTERRUPTED");
+        assertThat(stopped.metadata()).containsEntry("mode", "neural");
+        assertThat(stopped.metadata()).containsKey("citations");
+
+        assertThatThrownBy(() -> store.checkpoint(turn, "Bad", "invalid_status", Map.of()))
+            .isInstanceOf(BadRequestException.class);
+
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+            event("{\"type\":\"complete\",\"reply\":\"Late completion\",\"attemptId\":\"" + turn.attemptId() + "\"}")));
+        var lateEvents = stream.stream(turn).collectList().block(Duration.ofSeconds(10));
+        assertThat(lateEvents).isNotNull();
+        assertThat(lateEvents.getLast().event()).isEqualTo("saved");
+        assertThat(lateEvents.getLast().data()).contains("\"status\":\"interrupted\"").contains("Partial stop output");
+        assertThat(lateEvents.getLast().data()).doesNotContain("Late completion");
+
+        var persisted = store.history(alice, c.id(), 0, 50).getContent().getFirst();
+        assertThat(persisted.status()).isEqualTo("interrupted");
+        assertThat(persisted.content()).isEqualTo("Partial stop output");
+        assertThat(persisted.metadata()).containsEntry("errorCode", "AI_STREAM_INTERRUPTED");
+    }
+
+    @Test void staleAttemptIdsAndLateOrDuplicateEventsAreIgnoredInStream() {
+        var c = store.create(alice, null);
+        var turn = store.begin(alice, c.id(), input("Attempt fencing"));
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+            event("{\"type\":\"sources\",\"attemptId\":\"old-attempt\",\"citations\":[{\"citationId\":\"S9\",\"title\":\"Stale\"}]}"),
+            event("{\"type\":\"token\",\"attemptId\":\"old-attempt\",\"delta\":\"STALE \"}"),
+            event("{\"type\":\"complete\",\"attemptId\":\"old-attempt\",\"reply\":\"Stale reply\"}"),
+            event("{\"type\":\"done\",\"attemptId\":\"old-attempt\",\"reply\":\"Stale done\"}"),
+            event("{\"type\":\"error\",\"attemptId\":\"old-attempt\",\"code\":\"AI_STREAM_FAILED\"}"),
+            event("{\"type\":\"sources\",\"attemptId\":\"" + turn.attemptId() + "\",\"citations\":[{\"citationId\":\"S1\",\"title\":\"Fresh\"}]}"),
+            event("{\"type\":\"token\",\"attemptId\":\"" + turn.attemptId() + "\",\"delta\":\"Fresh \"}"),
+            event("{\"type\":\"complete\",\"attemptId\":\"" + turn.attemptId() + "\",\"reply\":\"Fresh reply\",\"citations\":[{\"citationId\":\"S1\",\"title\":\"Fresh\"}]}"),
+            event("{\"type\":\"token\",\"delta\":\" LATE_TAIL\"}"),
+            event("{\"type\":\"complete\",\"reply\":\"OVERWRITTEN\"}"),
+            event("{\"type\":\"error\",\"code\":\"LATE_ERROR\"}")));
+
+        var events = stream.stream(turn).collectList().block(Duration.ofSeconds(10));
+        assertThat(events).isNotNull();
+        assertThat(events.stream().filter(e -> "saved".equals(e.event())).count()).isEqualTo(1);
+        assertThat(events.getLast().event()).isEqualTo("saved");
+        var serialized = events.stream().map(ServerSentEvent::data).collect(java.util.stream.Collectors.joining("\n"));
+        assertThat(serialized).doesNotContain("Stale reply", "Stale done", "LATE_TAIL", "OVERWRITTEN", "LATE_ERROR");
+
+        var saved = store.history(alice, c.id(), 0, 50).getContent().getFirst();
+        assertThat(saved.status()).isEqualTo("completed");
+        assertThat(saved.content()).isEqualTo("Fresh reply");
+        assertThat(saved.metadata()).doesNotContainKey("errorCode");
+        assertThat((List<?>) saved.metadata().get("citations")).hasSize(1);
+
+        // Enforce <= 5 citations bound even when citations are delivered inside complete/done.
+        var c2 = store.create(alice, null);
+        var turn2 = store.begin(alice, c2.id(), input("Citation bound"));
+        var sixCitations = java.util.stream.IntStream.range(1, 7)
+            .mapToObj(i -> Map.of("citationId", "S" + i, "title", "Doc " + i)).toList();
+        var completeWithTooMany = new tools.jackson.databind.json.JsonMapper()
+            .writeValueAsString(Map.of("type", "complete", "reply", "Bounded", "citations", sixCitations));
+        when(ai.chatStream(any())).thenReturn(Flux.just(event(completeWithTooMany)));
+        stream.stream(turn2).collectList().block(Duration.ofSeconds(10));
+        var saved2 = store.history(alice, c2.id(), 0, 50).getContent().getFirst();
+        assertThat(saved2.status()).isEqualTo("completed");
+        assertThat(saved2.metadata()).doesNotContainKey("citations");
+    }
+
+    @Test void sharingOffVsSavedVsLiveProvenanceMissingForeignPublicProjectAndToctouDocRevocation() throws Exception {
+        var bobProject = new Project();
+        bobProject.setName("Bob public project");
+        bobProject.setOwner(users.findByKeycloakId(bob).orElseThrow());
+        bobProject.setIsPublic(true);
+        bobProject = projects.saveAndFlush(bobProject);
+        final String bobPublicProjectId = bobProject.getId();
+
+        // Missing, foreign private, and foreign public projects cannot be attached to a saved conversation.
+        assertThatThrownBy(() -> store.create(alice, "missing-project-id"))
+                .isInstanceOf(ResourceNotFoundException.class);
+        assertThatThrownBy(() -> store.create(alice, bobPublicProjectId))
+                .isInstanceOf(ForbiddenException.class);
+
+        var aliceProject = new Project();
+        aliceProject.setName("Alice workspace");
+        aliceProject.setOwner(users.findByKeycloakId(alice).orElseThrow());
+        aliceProject.setBoardType(in.voltforge.api.common.enums.BoardType.ARDUINO_UNO);
+        aliceProject = projects.saveAndFlush(aliceProject);
+
+        memory.put(alice, "units", "metric");
+        memory.put(bob, "units", "imperial");
+
+        var linked = store.create(alice, aliceProject.getId());
+
+        // 1. Sharing off excludes all private project/code/circuit/simulation/diagnostics fields, keeps user preferences
+        //    plus independent account-scoped documents and public-web consent intact.
+        var generalDoc = documents.save(alice, null, null, "General datasheet",
+                new in.voltforge.api.ai.document.DocumentExtractor().extract(
+                        "ZX700 voltage 3.3 V".getBytes(java.nio.charset.StandardCharsets.UTF_8), "general.txt"));
+        var off = input("What is ZX700 voltage?");
+        off.setIncludeProjectContext(false);
+        off.setProjectId(aliceProject.getId());
+        off.setProjectRevision(Long.toString(aliceProject.getDocumentRevision()));
+        off.setBoardType("ARDUINO_UNO");
+        off.setCode("private firmware");
+        off.setComponents(List.of(Map.of("id", "c1")));
+        off.setWires(List.of(Map.of("id", "w1")));
+        off.setNetlist(Map.of("nets", List.of()));
+        off.setSimulationState(Map.of("selectedOutput", Map.of("output", List.of("secret"))));
+        off.setFiles(List.of(Map.of("filename", "main.ino", "content", "secret")));
+        off.setDiagnostics(List.of(Map.of("message", "secret")));
+        off.setResearch(new in.voltforge.api.ai.dto.AiResearchRequest(
+                in.voltforge.api.ai.dto.AiResearchRequest.Mode.on,
+                "ZX700 datasheet",
+                true,
+                List.of(generalDoc.id())));
+        var offTurn = store.begin(alice, linked.id(), off);
+        assertThat(offTurn.request().getIncludeProjectContext()).isFalse();
+        assertThat(offTurn.request().getProjectId()).isNull();
+        assertThat(offTurn.request().getProjectRevision()).isNull();
+        assertThat(offTurn.request().getBoardType()).isNull();
+        assertThat(offTurn.request().getCode()).isNull();
+        assertThat(offTurn.request().getComponents()).isNull();
+        assertThat(offTurn.request().getWires()).isNull();
+        assertThat(offTurn.request().getNetlist()).isNull();
+        assertThat(offTurn.request().getSimulationState()).isNull();
+        assertThat(offTurn.request().getFiles()).isNull();
+        assertThat(offTurn.request().getDiagnostics()).isNull();
+        assertThat(offTurn.request().getContextProvenance())
+                .containsEntry("source", "none")
+                .containsEntry("includeProjectContext", false);
+        assertThat(offTurn.request().getApprovedUserPreferences()).containsEntry("units", "metric");
+        assertThat(offTurn.request().getApprovedUserPreferences()).doesNotContainValue("imperial");
+        assertThat(offTurn.request().getAuthorizedDocumentEvidence()).hasSize(1);
+        assertThat(offTurn.request().getResearch().mode()).isEqualTo(in.voltforge.api.ai.dto.AiResearchRequest.Mode.on);
+        assertThat(offTurn.request().getResearch().publicQuery()).isEqualTo("ZX700 datasheet");
+        store.stop(alice, linked.id());
+
+        // 2. Sharing on in saved-project workspace mode populates authoritative revision & saved-project provenance.
+        var saved = input("Review saved workspace");
+        saved.setIncludeProjectContext(true);
+        saved.setBoardType("ARDUINO_UNO");
+        saved.setCode("void setup(){}");
+        saved.setSimulationState(Map.of("source", "saved-project", "status", "No live runtime in AI Workspace; saved project configuration only"));
+        var savedTurn = store.begin(alice, linked.id(), saved);
+        assertThat(savedTurn.request().getProjectId()).isEqualTo(aliceProject.getId());
+        assertThat(savedTurn.request().getProjectRevision()).isEqualTo(Long.toString(aliceProject.getDocumentRevision()));
+        assertThat(savedTurn.request().getContextProvenance())
+                .containsEntry("source", "saved-project")
+                .containsEntry("projectId", aliceProject.getId())
+                .containsEntry("projectRevision", Long.toString(aliceProject.getDocumentRevision()))
+                .containsEntry("liveExecutionAttached", false)
+                .containsEntry("selectedOutputAttached", false);
+        store.stop(alice, linked.id());
+
+        // 3. Sharing on in live-editor mode sets live-editor provenance and selectedOutputAttached=true.
+        var live = input("Inspect live output");
+        live.setIncludeProjectContext(true);
+        live.setProjectId(aliceProject.getId());
+        live.setBoardType("ARDUINO_UNO");
+        live.setSimulationState(Map.of("source", "live-editor", "executionMode", "avr8js",
+                "selectedOutput", Map.of("runId", "run-9", "projectId", aliceProject.getId(), "output", List.of("OK"))));
+        live.setDiagnostics(List.of(Map.of("message", "warning")));
+        var liveTurn = store.begin(alice, linked.id(), live);
+        assertThat(liveTurn.request().getContextProvenance())
+                .containsEntry("source", "live-editor")
+                .containsEntry("liveExecutionAttached", true)
+                .containsEntry("selectedOutputAttached", true);
+        store.stop(alice, linked.id());
+
+        // 4. TOCTOU document deletion and version drift detected during reserveTurn without persisting messages.
+        var doc = documents.save(alice, aliceProject.getId(), null, "Scoped spec",
+                new in.voltforge.api.ai.document.DocumentExtractor().extract(
+                        "ZX900 voltage 3.3 V".getBytes(java.nio.charset.StandardCharsets.UTF_8), "spec.txt"));
+        int messagesBeforeToctou = store.history(alice, linked.id(), 0, 50).getContent().size();
+
+        var docReq = input("What is ZX900 voltage?");
+        docReq.setIncludeProjectContext(true);
+        docReq.setProjectId(aliceProject.getId());
+        docReq.setResearch(new in.voltforge.api.ai.dto.AiResearchRequest(null, null, false, List.of(doc.id())));
+
+        var docDeleteStarted = new java.util.concurrent.CountDownLatch(1);
+        var allowDeleteResume = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(inv -> {
+            var realEvidence = (List<Map<String, Object>>) inv.callRealMethod();
+            docDeleteStarted.countDown();
+            assertThat(allowDeleteResume.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return realEvidence;
+        }).when(documents).retrieve(eq(alice), eq(aliceProject.getId()), eq(List.of(doc.id())), eq("What is ZX900 voltage?"));
+
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var beginFuture = pool.submit(() -> store.begin(alice, linked.id(), docReq));
+            assertThat(docDeleteStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            documents.delete(alice, doc.id());
+            allowDeleteResume.countDown();
+            assertThatThrownBy(() -> {
+                try {
+                    beginFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    throw ex.getCause();
+                }
+            }).isInstanceOf(ResourceNotFoundException.class);
+            assertThat(store.history(alice, linked.id(), 0, 50).getContent()).hasSize(messagesBeforeToctou);
+        } finally {
+            allowDeleteResume.countDown();
+            reset(documents);
+        }
+
+        // 5. TOCTOU document version drift detected during reserveTurn without persisting messages.
+        var versionedDoc = documents.save(alice, aliceProject.getId(), null, "Versioned spec",
+                new in.voltforge.api.ai.document.DocumentExtractor().extract(
+                        "ZX910 voltage 3.3 V".getBytes(java.nio.charset.StandardCharsets.UTF_8), "vspec.txt"));
+        var driftReq = input("What is ZX910 voltage?");
+        driftReq.setIncludeProjectContext(true);
+        driftReq.setProjectId(aliceProject.getId());
+        driftReq.setResearch(new in.voltforge.api.ai.dto.AiResearchRequest(null, null, false, List.of(versionedDoc.id())));
+
+        var versionRetrieveDone = new java.util.concurrent.CountDownLatch(1);
+        var allowVersionResume = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(inv -> {
+            var realEvidence = (List<Map<String, Object>>) inv.callRealMethod();
+            versionRetrieveDone.countDown();
+            assertThat(allowVersionResume.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return realEvidence;
+        }).when(documents).retrieve(eq(alice), eq(aliceProject.getId()), eq(List.of(versionedDoc.id())), eq("What is ZX910 voltage?"));
+
+        try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var beginFuture = pool.submit(() -> store.begin(alice, linked.id(), driftReq));
+            assertThat(versionRetrieveDone.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            documents.save(alice, aliceProject.getId(), versionedDoc.id(), "Versioned spec",
+                    new in.voltforge.api.ai.document.DocumentExtractor().extract(
+                            "ZX910 voltage 5.0 V".getBytes(java.nio.charset.StandardCharsets.UTF_8), "vspec.txt"));
+            allowVersionResume.countDown();
+            assertThatThrownBy(() -> {
+                try {
+                    beginFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    throw ex.getCause();
+                }
+            }).isInstanceOfSatisfying(ConflictException.class,
+                    ex -> assertThat(ex.getErrorCode()).isEqualTo("DOCUMENT_VERSION_CHANGED"));
+            assertThat(store.history(alice, linked.id(), 0, 50).getContent()).hasSize(messagesBeforeToctou);
+        } finally {
+            allowVersionResume.countDown();
+            reset(documents);
+        }
+
+        // 6. Account isolation: Bob cannot begin turns on Alice's conversation or access Alice's project/docs.
+        assertThatThrownBy(() -> store.begin(bob, linked.id(), input("Bob probe")))
+                .isInstanceOf(ResourceNotFoundException.class);
+        var bobConv = store.create(bob, null);
+        var bobTurn = store.begin(bob, bobConv.id(), input("Bob general"));
+        assertThat(bobTurn.request().getApprovedUserPreferences()).containsEntry("units", "imperial");
+        assertThat(bobTurn.request().getProjectId()).isNull();
+    }
+
+    @Test void idleAndTotalStreamDeadlinesSaveFailedGenerationTimeoutInsteadOfInterruptedAndProtectRetry() {
+        var mapper = new tools.jackson.databind.json.JsonMapper();
+
+        // 1. Idle timeout: Flux.never() expires streamIdleTimeoutSeconds -> status='failed', errorCode='AI_GENERATION_TIMEOUT'
+        var idleConfig = new in.voltforge.api.config.VoltforgeAiConfig();
+        org.springframework.test.util.ReflectionTestUtils.setField(idleConfig, "streamIdleTimeoutSeconds", 1);
+        org.springframework.test.util.ReflectionTestUtils.setField(idleConfig, "streamingTimeoutSeconds", 10);
+        var idleStream = new ConversationStream(store, ai, mapper, telemetry, idleConfig);
+
+        var c1 = store.create(alice, null);
+        var req1 = input("Idle timeout probe");
+        var turn1 = store.begin(alice, c1.id(), req1);
+        when(ai.chatStream(any())).thenReturn(Flux.never());
+        var idleEvents = idleStream.stream(turn1).collectList().block(Duration.ofSeconds(5));
+        assertThat(idleEvents).isNotNull();
+        assertThat(idleEvents.getLast().event()).isEqualTo("saved");
+        var savedIdle = store.history(alice, c1.id(), 0, 50).getContent().getFirst();
+        assertThat(savedIdle.status()).isEqualTo("failed");
+        assertThat(savedIdle.metadata()).containsEntry("errorCode", "AI_GENERATION_TIMEOUT");
+
+        // 2. Total deadline: periodic keepalives keep idle timer alive, total deadline fires at 1s -> failed + AI_GENERATION_TIMEOUT
+        var totalConfig = new in.voltforge.api.config.VoltforgeAiConfig();
+        org.springframework.test.util.ReflectionTestUtils.setField(totalConfig, "streamIdleTimeoutSeconds", 5);
+        org.springframework.test.util.ReflectionTestUtils.setField(totalConfig, "streamingTimeoutSeconds", 1);
+        var totalStream = new ConversationStream(store, ai, mapper, telemetry, totalConfig);
+
+        var c2 = store.create(alice, null);
+        var req2 = input("Total timeout probe");
+        var turn2 = store.begin(alice, c2.id(), req2);
+        when(ai.chatStream(any())).thenReturn(Flux.interval(Duration.ofMillis(150))
+                .map(ignored -> ServerSentEvent.<String>builder().comment("keepalive").build()));
+        var totalEvents = totalStream.stream(turn2).collectList().block(Duration.ofSeconds(5));
+        assertThat(totalEvents).isNotNull();
+        assertThat(totalEvents.getLast().event()).isEqualTo("saved");
+        var savedTotal = store.history(alice, c2.id(), 0, 50).getContent().getFirst();
+        assertThat(savedTotal.status()).isEqualTo("failed");
+        assertThat(savedTotal.metadata()).containsEntry("errorCode", "AI_GENERATION_TIMEOUT");
+        assertThat(((Map<?, ?>) telemetry.snapshot().get("faultCodes")).get("AI_GENERATION_TIMEOUT")).isNotNull();
+
+        // 3. Retrying after timeout rejects stale late events from timed-out attemptId.
+        req2.setRetry(true);
+        var retryTurn = store.begin(alice, c2.id(), req2);
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+                event("{\"type\":\"token\",\"attemptId\":\"" + turn2.attemptId() + "\",\"delta\":\"LATE_STALE \"}"),
+                event("{\"type\":\"complete\",\"attemptId\":\"" + turn2.attemptId() + "\",\"reply\":\"STALE_OVERWRITE\"}"),
+                event("{\"type\":\"token\",\"attemptId\":\"" + retryTurn.attemptId() + "\",\"delta\":\"Fresh \"}"),
+                event("{\"type\":\"complete\",\"attemptId\":\"" + retryTurn.attemptId() + "\",\"reply\":\"Fresh answer\"}")));
+        stream.stream(retryTurn).collectList().block(Duration.ofSeconds(5));
+        var retriedSaved = store.history(alice, c2.id(), 0, 50).getContent().getFirst();
+        assertThat(retriedSaved.status()).isEqualTo("completed");
+        assertThat(retriedSaved.content()).isEqualTo("Fresh answer");
+        assertThat(retriedSaved.metadata()).doesNotContainKey("errorCode");
+    }
+
+    @Test void usageLedgerFinalizesOnceOnCompletionAndReplayDoesNotDoubleSettle() {
+        int activeBefore = usageLedger.activeReservationCount();
+        var c = store.create(alice, null);
+        var req = input("Usage measured stream");
+        var turn = store.begin(alice, c.id(), req);
+        String opId = ConversationStore.operationId(c.id(), req.getClientRequestId());
+
+        assertThat(usageLedger.findOperation(opId)).get().satisfies(r ->
+                assertThat(r.state()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.UsageState.RESERVED));
+
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+                event("{\"type\":\"token\",\"attemptId\":\"" + turn.attemptId() + "\",\"delta\":\"Measured \"}"),
+                event("{\"type\":\"complete\",\"attemptId\":\"" + turn.attemptId() + "\",\"reply\":\"Measured reply\","
+                        + "\"usage\":{\"measurementStatus\":\"measured\",\"tokensMeasured\":true,\"modelCalls\":1,"
+                        + "\"promptTokens\":60,\"completionTokens\":20,\"totalTokens\":80,\"durationMs\":45}}")));
+
+        var events = stream.stream(turn).collectList().block(Duration.ofSeconds(5));
+        assertThat(events).isNotNull();
+        assertThat(events.getLast().event()).isEqualTo("saved");
+
+        var settled = usageLedger.findOperation(opId).orElseThrow();
+        assertThat(settled.state()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.UsageState.FINALIZED);
+        assertThat(settled.outcome()).isEqualTo("completed");
+        assertThat(settled.measurementStatus()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.MeasurementStatus.MEASURED);
+        assertThat(settled.totalTokens()).isEqualTo(80);
+        assertThat(usageLedger.activeReservationCount()).isEqualTo(activeBefore);
+
+        // Browser message metadata must never leak internal usage/accounting objects
+        var savedMsg = store.history(alice, c.id(), 0, 50).getContent().getFirst();
+        assertThat(savedMsg.metadata()).doesNotContainKey("usage");
+
+        // Replay must not re-reserve or double-settle
+        var replayTurn = store.begin(alice, c.id(), req);
+        assertThat(replayTurn.replay()).isTrue();
+        stream.stream(replayTurn).collectList().block(Duration.ofSeconds(5));
+        assertThat(usageLedger.findOperation(opId)).contains(settled);
+        assertThat(usageLedger.activeReservationCount()).isEqualTo(activeBefore);
+    }
+
+    @Test void missingRuntimeMeasurementRecordsUnavailableWithoutFabricatedTokens() {
+        var c = store.create(alice, null);
+        var req = input("Uninstrumented runtime");
+        var turn = store.begin(alice, c.id(), req);
+        String opId = ConversationStore.operationId(c.id(), req.getClientRequestId());
+
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+                event("{\"type\":\"token\",\"attemptId\":\"" + turn.attemptId() + "\",\"delta\":\"Plain \"}"),
+                event("{\"type\":\"complete\",\"attemptId\":\"" + turn.attemptId() + "\",\"reply\":\"Plain reply\"}")));
+
+        stream.stream(turn).collectList().block(Duration.ofSeconds(5));
+
+        var settled = usageLedger.findOperation(opId).orElseThrow();
+        assertThat(settled.state()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.UsageState.FINALIZED);
+        assertThat(settled.measurementStatus()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.MeasurementStatus.UNAVAILABLE);
+        assertThat(settled.tokensMeasured()).isFalse();
+        assertThat(settled.promptTokens()).isNull();
+        assertThat(settled.completionTokens()).isNull();
+        assertThat(settled.totalTokens()).isNull();
+    }
+
+    @Test void stopAndRetryReleasesFirstAttemptAndSettlesNewAttemptOnce() {
+        var c = store.create(alice, null);
+        var req = input("Stop then retry");
+        var turn1 = store.begin(alice, c.id(), req);
+        String opId = ConversationStore.operationId(c.id(), req.getClientRequestId());
+
+        store.stop(alice, c.id());
+        var released = usageLedger.findAttempt(turn1.attemptId()).orElseThrow();
+        assertThat(released.state()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.UsageState.RELEASED);
+        assertThat(released.outcome()).isEqualTo("interrupted");
+        assertThat(usageLedger.isFinalizedCompleted(opId)).isFalse();
+
+        req.setRetry(true);
+        var turn2 = store.begin(alice, c.id(), req);
+        assertThat(turn2.attemptId()).isNotEqualTo(turn1.attemptId());
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+                event("{\"type\":\"complete\",\"attemptId\":\"" + turn2.attemptId() + "\",\"reply\":\"Retried reply\","
+                        + "\"usage\":{\"measurementStatus\":\"measured\",\"tokensMeasured\":true,\"modelCalls\":1,"
+                        + "\"promptTokens\":20,\"completionTokens\":10,\"totalTokens\":30,\"durationMs\":15}}")));
+
+        stream.stream(turn2).collectList().block(Duration.ofSeconds(5));
+        var settled = usageLedger.findOperation(opId).orElseThrow();
+        assertThat(settled.state()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.UsageState.FINALIZED);
+        assertThat(settled.attemptId()).isEqualTo(turn2.attemptId());
+        assertThat(settled.totalTokens()).isEqualTo(30);
+    }
+
+    @Test void databaseRollbackReleasesActiveUsageReservationCleanly() {
+        int activeBefore = usageLedger.activeReservationCount();
+        var c = store.create(alice, null);
+        var req = input("Rollback usage release");
+        var turn = store.begin(alice, c.id(), req);
+        String opId = ConversationStore.operationId(c.id(), req.getClientRequestId());
+
+        when(ai.chatStream(any())).thenReturn(Flux.just(
+                event("{\"type\":\"complete\",\"attemptId\":\"" + turn.attemptId() + "\",\"reply\":\"Will rollback\"}")));
+
+        jdbc.execute("ALTER TABLE ai_messages ADD CONSTRAINT usage_rollback_fault CHECK (id <> '" + turn.assistant().id() + "' OR status = 'pending')");
+        try {
+            assertThatThrownBy(() -> stream.stream(turn).blockLast(Duration.ofSeconds(10)))
+                    .isInstanceOf(RuntimeException.class);
+            var released = usageLedger.findAttempt(turn.attemptId()).orElseThrow();
+            assertThat(released.state()).isEqualTo(in.voltforge.api.ai.gateway.AiUsageLedger.UsageState.RELEASED);
+            assertThat(usageLedger.activeReservationCount()).isEqualTo(activeBefore);
+            assertThat(usageLedger.isFinalizedCompleted(opId)).isFalse();
+        } finally {
+            jdbc.execute("ALTER TABLE ai_messages DROP CONSTRAINT usage_rollback_fault");
+        }
+    }
+
+    @Test void customEntitlementPolicyRunsAfterOwnershipAndBeforeDocumentRetrieval() {
+        in.voltforge.api.ai.gateway.AiEntitlementPolicy customPolicy = mock(in.voltforge.api.ai.gateway.AiEntitlementPolicy.class);
+        var localLedger = new in.voltforge.api.ai.gateway.AiUsageLedger(telemetry);
+        var gatedStore = new ConversationStore(
+                conversations, messages, users, projects, projectService, gatewayPolicy,
+                memory, documents, telemetry, transactionManager, customPolicy, localLedger);
+
+        var aliceConv = gatedStore.create(alice, null);
+        var bobReq = input("Bob unauthorized probe");
+        clearInvocations(documents, ai);
+
+        // 1. Ownership denial precedes entitlement policy and document retrieval
+        assertThatThrownBy(() -> gatedStore.begin(bob, aliceConv.id(), bobReq))
+                .isInstanceOf(ResourceNotFoundException.class);
+        verifyNoInteractions(customPolicy, documents, ai);
+
+        // 2. Entitlement denial runs BEFORE documents.retrieve and ai.chatStream
+        when(customPolicy.authorizeAndReserve(any()))
+                .thenReturn(in.voltforge.api.ai.gateway.AiEntitlementPolicy.EntitlementReservation.denied(
+                        "AI_QUOTA_EXCEEDED", "Quota reached"));
+        var aliceReq = input("Alice quota denied");
+        assertThatThrownBy(() -> gatedStore.begin(alice, aliceConv.id(), aliceReq))
+                .isInstanceOfSatisfying(in.voltforge.api.ai.gateway.AiGatewayException.class,
+                        ex -> assertThat(ex.getErrorCode()).isEqualTo("AI_QUOTA_EXCEEDED"));
+        verify(customPolicy).authorizeAndReserve(any());
+        verifyNoInteractions(documents, ai);
+        assertThat(localLedger.activeReservationCount()).isZero();
     }
 }
